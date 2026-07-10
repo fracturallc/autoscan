@@ -6,6 +6,17 @@ conditionally runs follow-up tools (`nikto`, `whatweb`, `gobuster`,
 `enum4linux`, `sslscan`) based on the services `nmap` discovers, and saves a
 combined report to `scan_results/`.
 
+### WordPress detection
+
+For each detected web service, autoscan checks whether it's running
+WordPress - first from `whatweb`'s fingerprint, and if that's inconclusive
+(or `whatweb` isn't installed) by fetching the page directly and checking for
+`wp-content`, `wp-includes`, `wp-json`, or `wp-login.php`. If WordPress is
+detected, `wpscan` is run automatically against it (vulnerability/plugin/theme/
+user enumeration, more aggressive in Deep mode). An optional WPScan API token
+can be entered in the GUI to pull vulnerability data from the WPScan
+vulnerability database; without one, wpscan still runs but without that data.
+
 ## OpenVAS / GVM scanning
 
 The GUI can optionally also drive a full OpenVAS scan via a Greenbone

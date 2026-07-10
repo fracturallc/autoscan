@@ -4,7 +4,8 @@ Autoscan GUI - runs Kali Linux scanners against a target and saves output to a t
 
 Intended to run ON Kali Linux (or any system with the tools below installed and on PATH).
 Requires: nmap (core). Optional, used automatically when installed and relevant:
-nikto, whatweb, gobuster, enum4linux, sslscan.
+nikto, whatweb, gobuster, enum4linux, sslscan, wpscan (run automatically against
+any web service detected as WordPress).
 
 Optionally also drives an OpenVAS/GVM scan (via the `python-gvm` package and a
 reachable gvmd) when enabled and credentials are supplied - see openvas_scanner.py.
@@ -21,6 +22,8 @@ import queue
 import threading
 import subprocess
 import datetime
+import urllib.error
+import urllib.request
 import tkinter as tk
 from tkinter import ttk, scrolledtext, messagebox
 
@@ -32,6 +35,9 @@ COMMON_WORDLISTS = [
     "/usr/share/wordlists/dirb/common.txt",
     "/usr/share/seclists/Discovery/Web-Content/common.txt",
 ]
+
+# Signatures checked against a page fetch when whatweb isn't available/decisive.
+WORDPRESS_SIGNATURES = ("wp-content", "wp-includes", "wp-json", "wp-login.php")
 
 
 def find_wordlist():
@@ -78,6 +84,12 @@ class ScannerApp:
         self.depth_var = tk.StringVar(value="standard")
         ttk.Radiobutton(top, text="Standard", variable=self.depth_var, value="standard").grid(row=0, column=3, sticky="w")
         ttk.Radiobutton(top, text="Deep", variable=self.depth_var, value="deep").grid(row=0, column=4, sticky="w")
+
+        ttk.Label(top, text="WPScan API token (optional):").grid(row=1, column=0, sticky="w", pady=(6, 0))
+        self.wpscan_token_var = tk.StringVar()
+        ttk.Entry(top, textvariable=self.wpscan_token_var, width=40, show="*").grid(
+            row=1, column=1, sticky="w", padx=6, pady=(6, 0)
+        )
 
         ov = ttk.LabelFrame(self.root, text="OpenVAS (GVM) scan - optional, slow")
         ov.pack(fill="x", padx=8, pady=(0, 6))
@@ -284,11 +296,17 @@ class ScannerApp:
             for port in web_ports:
                 scheme = "https" if "ssl" in open_ports[port] or "https" in open_ports[port] or port == 443 else "http"
                 url = f"{scheme}://{target}:{port}"
-                report_sections.append(
-                    self._run_tool(["whatweb", url], f"whatweb - tech fingerprint ({url})")
-                )
+                whatweb_out = self._run_tool(["whatweb", url], f"whatweb - tech fingerprint ({url})")
+                report_sections.append(whatweb_out)
                 if self.stop_requested:
                     break
+
+                if self._detect_wordpress(url, whatweb_out):
+                    self._log(f"\n[+] WordPress detected at {url}\n")
+                    report_sections.append(self._run_wpscan(url, depth))
+                    if self.stop_requested:
+                        break
+
                 report_sections.append(
                     self._run_tool(["nikto", "-h", url], f"nikto - web vuln scan ({url})")
                 )
@@ -370,6 +388,29 @@ class ScannerApp:
 
         self._log("[openvas] Scan complete.\n")
         return header + report_text
+
+    def _detect_wordpress(self, url, whatweb_output=""):
+        """Detect WordPress from whatweb's fingerprint, falling back to a direct
+        page fetch (checked for wp-content/wp-includes/etc.) if whatweb didn't
+        catch it or isn't installed."""
+        if "wordpress" in whatweb_output.lower():
+            return True
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=8) as resp:
+                body = resp.read(50000).decode("utf-8", errors="ignore").lower()
+                headers = str(resp.headers).lower()
+        except (urllib.error.URLError, OSError, ValueError):
+            return False
+        return any(sig in body or sig in headers for sig in WORDPRESS_SIGNATURES)
+
+    def _run_wpscan(self, url, depth):
+        cmd = ["wpscan", "--url", url, "--no-banner", "--random-user-agent"]
+        cmd += ["--enumerate", "vp,vt,tt,cb,dbe,u" if depth == "deep" else "vp,vt,u"]
+        token = self.wpscan_token_var.get().strip()
+        if token:
+            cmd += ["--api-token", token]
+        return self._run_tool(cmd, f"wpscan - WordPress vulnerability scan ({url})")
 
     def _parse_open_ports(self, nmap_output):
         """Parse lines like '80/tcp open  http    Apache httpd 2.4.41' from nmap output."""
