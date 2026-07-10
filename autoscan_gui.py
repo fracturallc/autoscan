@@ -6,6 +6,9 @@ Intended to run ON Kali Linux (or any system with the tools below installed and 
 Requires: nmap (core). Optional, used automatically when installed and relevant:
 nikto, whatweb, gobuster, enum4linux, sslscan.
 
+Optionally also drives an OpenVAS/GVM scan (via the `python-gvm` package and a
+reachable gvmd) when enabled and credentials are supplied - see openvas_scanner.py.
+
 For authorized security testing only (systems you own, CTF targets, or engagements
 with written permission).
 """
@@ -20,6 +23,8 @@ import subprocess
 import datetime
 import tkinter as tk
 from tkinter import ttk, scrolledtext, messagebox
+
+from openvas_scanner import GVM_AVAILABLE, OpenVASScanner
 
 RESULTS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "scan_results")
 
@@ -53,6 +58,7 @@ class ScannerApp:
         self.proc = None
         self.stop_requested = False
         self.worker = None
+        self.openvas_scanner = None
 
         self._build_ui()
         self.root.after(80, self._poll_queue)
@@ -72,6 +78,41 @@ class ScannerApp:
         self.depth_var = tk.StringVar(value="standard")
         ttk.Radiobutton(top, text="Standard", variable=self.depth_var, value="standard").grid(row=0, column=3, sticky="w")
         ttk.Radiobutton(top, text="Deep", variable=self.depth_var, value="deep").grid(row=0, column=4, sticky="w")
+
+        ov = ttk.LabelFrame(self.root, text="OpenVAS (GVM) scan - optional, slow")
+        ov.pack(fill="x", padx=8, pady=(0, 6))
+
+        self.openvas_var = tk.BooleanVar(value=False)
+        ov_chk = ttk.Checkbutton(
+            ov,
+            text="Also run an OpenVAS/GVM scan against this target",
+            variable=self.openvas_var,
+            command=self._on_openvas_toggle,
+        )
+        ov_chk.grid(row=0, column=0, columnspan=4, sticky="w", padx=6, pady=(4, 2))
+        self.openvas_chk = ov_chk
+        if not GVM_AVAILABLE:
+            ov_chk.configure(state="disabled")
+            ttk.Label(
+                ov,
+                text="(requires the python-gvm package: pip install python-gvm)",
+                foreground="gray",
+            ).grid(row=1, column=0, columnspan=4, sticky="w", padx=6)
+
+        ttk.Label(ov, text="GVM username:").grid(row=2, column=0, sticky="w", padx=6)
+        self.gvm_user_var = tk.StringVar()
+        self.gvm_user_entry = ttk.Entry(ov, textvariable=self.gvm_user_var, width=18, state="disabled")
+        self.gvm_user_entry.grid(row=2, column=1, sticky="w", padx=6)
+
+        ttk.Label(ov, text="GVM password:").grid(row=2, column=2, sticky="w", padx=6)
+        self.gvm_pass_var = tk.StringVar()
+        self.gvm_pass_entry = ttk.Entry(ov, textvariable=self.gvm_pass_var, width=18, show="*", state="disabled")
+        self.gvm_pass_entry.grid(row=2, column=3, sticky="w", padx=6)
+
+        ttk.Label(ov, text="GVM host (blank = local unix socket):").grid(row=3, column=0, columnspan=2, sticky="w", padx=6, pady=(0, 4))
+        self.gvm_host_var = tk.StringVar()
+        self.gvm_host_entry = ttk.Entry(ov, textvariable=self.gvm_host_var, width=18, state="disabled")
+        self.gvm_host_entry.grid(row=3, column=2, columnspan=2, sticky="w", padx=6, pady=(0, 4))
 
         self.auth_var = tk.BooleanVar(value=False)
         auth_chk = ttk.Checkbutton(
@@ -96,6 +137,12 @@ class ScannerApp:
         self.log = scrolledtext.ScrolledText(self.root, wrap="word", font=("Consolas", 9))
         self.log.pack(fill="both", expand=True, padx=8, pady=8)
         self.log.configure(state="disabled")
+
+    def _on_openvas_toggle(self):
+        state = "normal" if self.openvas_var.get() else "disabled"
+        self.gvm_user_entry.configure(state=state)
+        self.gvm_pass_entry.configure(state=state)
+        self.gvm_host_entry.configure(state=state)
 
     def open_results_folder(self):
         os.makedirs(RESULTS_DIR, exist_ok=True)
@@ -148,6 +195,12 @@ class ScannerApp:
         if shutil.which("nmap") is None:
             messagebox.showerror("nmap not found", "nmap is required and was not found on PATH.")
             return
+        if self.openvas_var.get() and not (self.gvm_user_var.get().strip() and self.gvm_pass_var.get()):
+            messagebox.showwarning(
+                "GVM credentials required",
+                "Enter a GVM username and password, or uncheck the OpenVAS scan option.",
+            )
+            return
 
         self.stop_requested = False
         self.start_btn.configure(state="disabled")
@@ -169,6 +222,8 @@ class ScannerApp:
                 self.proc.terminate()
             except Exception:
                 pass
+        if self.openvas_scanner is not None:
+            self.openvas_scanner.request_stop()
         self._log("\n[!] Stop requested by user.\n")
 
     def _run_tool(self, cmd, label):
@@ -277,7 +332,44 @@ class ScannerApp:
                 )
             )
 
+        # ---- Stage 4: optional OpenVAS/GVM scan ----
+        if self.openvas_var.get() and not self.stop_requested:
+            report_sections.append(self._run_openvas_stage(target))
+
         self._finish(report_sections, target, started, aborted=self.stop_requested)
+
+    def _run_openvas_stage(self, target):
+        label = "OpenVAS/GVM - full vulnerability scan"
+        self._log(f"\n{'=' * 70}\n[+] {label}\n{'=' * 70}\n")
+        header = f"### {label}\n"
+
+        if not GVM_AVAILABLE:
+            msg = "[skip] python-gvm not installed, skipping OpenVAS scan.\n"
+            self._log(msg)
+            return header + msg
+
+        try:
+            self.openvas_scanner = OpenVASScanner(
+                username=self.gvm_user_var.get().strip(),
+                password=self.gvm_pass_var.get(),
+                host=self.gvm_host_var.get().strip() or None,
+                log=self._log,
+            )
+            report_text = self.openvas_scanner.scan(target)
+        except Exception as e:
+            err = f"[error running OpenVAS scan: {e}]\n"
+            self._log(err)
+            return header + err
+        finally:
+            self.openvas_scanner = None
+
+        if report_text is None:
+            msg = "[openvas] Scan did not complete (stopped or failed before a report was available).\n"
+            self._log(msg)
+            return header + msg
+
+        self._log("[openvas] Scan complete.\n")
+        return header + report_text
 
     def _parse_open_ports(self, nmap_output):
         """Parse lines like '80/tcp open  http    Apache httpd 2.4.41' from nmap output."""

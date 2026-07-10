@@ -1,0 +1,3 @@
+# Optional dependency: enables the OpenVAS/GVM scan stage in autoscan_gui.py.
+# The GUI runs fine without it; the OpenVAS option is just disabled.
+python-gvm
